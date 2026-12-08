@@ -41,8 +41,32 @@ const SNAP_RADIUS_METERS = 5000;
 // Código da ORS para "não há via trafegável perto da coordenada".
 const ORS_UNROUTABLE_POINT = 2010;
 
+// A HeiGIT desativou o host api.openrouteservice.org em 2026-11-24: desde então ele responde
+// 410 com uma página HTML avisando da mudança. Os serviços continuam os mesmos (mesma chave,
+// mesmo header Authorization), agora sob api.heigit.org com um prefixo por serviço.
+const ORS_DEFAULT_URL = 'https://api.heigit.org';
+const LEGACY_ORS_HOST = 'api.openrouteservice.org';
+const GEOCODE_SEARCH_PATH = '/pelias/v1/search';
+const DIRECTIONS_DRIVING_PATH = '/openrouteservice/v2/directions/driving-car';
+
+// Instâncias com ORS_URL ainda apontando para o host antigo (era o valor do .env.example)
+// passariam a falhar em todo cálculo; migramos para o host novo sem exigir troca de config.
+const resolveOrsUrl = (configured: string | undefined): { url: string; migratedFromLegacy: boolean } => {
+  const trimmed = configured?.trim().replace(/\/+$/, '');
+  if (!trimmed) {
+    return { url: ORS_DEFAULT_URL, migratedFromLegacy: false };
+  }
+  if (trimmed.includes(LEGACY_ORS_HOST)) {
+    return { url: ORS_DEFAULT_URL, migratedFromLegacy: true };
+  }
+  return { url: trimmed, migratedFromLegacy: false };
+};
+
+const ORS_GENERIC_ERROR = 'Falha na comunicação com o serviço de rotas (OpenRouteService), tente novamente mais tarde';
+
 // A ORS devolve o motivo real dentro de um JSON aninhado — sem tratamento, o corpo cru da
-// resposta vazava para a tela do usuário.
+// resposta vazava para a tela do usuário (inclusive páginas HTML inteiras, como a do aviso de
+// mudança de host). Corpo que não é o JSON de erro da ORS nunca chega ao usuário.
 const orsErrorMessage = (body: string): string => {
   try {
     const parsed = JSON.parse(body) as { error?: { code?: number; message?: string } };
@@ -53,9 +77,9 @@ const orsErrorMessage = (body: string): string => {
       return `Falha na comunicação com a OpenRouteService: ${parsed.error.message}`;
     }
   } catch {
-    // Corpo não-JSON: cai no retorno genérico abaixo.
+    // Corpo não-JSON (ex.: página HTML): cai no retorno genérico abaixo.
   }
-  return `Falha na comunicação com a OpenRouteService: ${body}`;
+  return ORS_GENERIC_ERROR;
 };
 
 // Remonta o destino resolvido a partir do documento em cache. Registros gravados antes destes
@@ -99,7 +123,13 @@ export class DistanceService {
     private readonly distanceCalculationModel: Model<DistanceCalculationDocument>,
   ) {
     this.orsApiKey = this.configService.get<string>('ORS_API_KEY') ?? null;
-    this.orsUrl = this.configService.get<string>('ORS_URL') ?? 'https://api.openrouteservice.org';
+    const { url, migratedFromLegacy } = resolveOrsUrl(this.configService.get<string>('ORS_URL'));
+    this.orsUrl = url;
+    if (migratedFromLegacy) {
+      this.logger.warn(
+        `ORS_URL aponta para ${LEGACY_ORS_HOST}, desativado pela HeiGIT; usando ${ORS_DEFAULT_URL}. Atualize a variável de ambiente.`,
+      );
+    }
   }
 
   private getApiKey(): string {
@@ -137,6 +167,7 @@ export class DistanceService {
       if (response.status === 429) {
         throw new BadRequestException('Cota/limite de requisições da OpenRouteService excedido, tente novamente mais tarde');
       }
+      this.logger.error(`OpenRouteService respondeu ${response.status} em ${path}: ${body.slice(0, 500)}`);
       throw new BadRequestException(orsErrorMessage(body));
     }
 
@@ -161,7 +192,7 @@ export class DistanceService {
 
     const result = await this.orsFetch<{
       features: { geometry: { coordinates: [number, number] }; properties?: { label?: string } }[];
-    }>(`/geocode/search?${params.toString()}`);
+    }>(`${GEOCODE_SEARCH_PATH}?${params.toString()}`);
     if (!result.features || result.features.length === 0) {
       throw new NotFoundException(`Endereço não encontrado: ${address}`);
     }
@@ -181,7 +212,7 @@ export class DistanceService {
     destination: { lat: number; lon: number },
   ): Promise<{ distanceKm: number; durationMin: number }> {
     const result = await this.orsFetch<{ routes?: { summary: { distance: number; duration: number } }[] }>(
-      '/v2/directions/driving-car',
+      DIRECTIONS_DRIVING_PATH,
       {
         method: 'POST',
         body: JSON.stringify({
