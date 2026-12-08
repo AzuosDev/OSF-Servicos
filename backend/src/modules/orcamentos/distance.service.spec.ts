@@ -31,13 +31,17 @@ describe('DistanceService', () => {
   let configGet: jest.Mock;
   let fetchSpy: jest.SpyInstance;
 
-  const buildModule = async (orsApiKey: string | undefined) => {
+  const buildModule = async (orsApiKey: string | undefined, orsUrl?: string) => {
     modelMock = {
       findOne: jest.fn(),
       create: jest.fn(),
       findByIdAndDelete: jest.fn().mockReturnValue({ exec: jest.fn().mockResolvedValue(null) }),
     };
-    configGet = jest.fn((key: string) => (key === 'ORS_API_KEY' ? orsApiKey : undefined));
+    configGet = jest.fn((key: string) => {
+      if (key === 'ORS_API_KEY') return orsApiKey;
+      if (key === 'ORS_URL') return orsUrl;
+      return undefined;
+    });
 
     const moduleRef = await Test.createTestingModule({
       providers: [
@@ -345,6 +349,68 @@ describe('DistanceService', () => {
       lat: -3.4,
       lon: -39.5,
     });
+  });
+
+  const mockFullCalculation = () => {
+    modelMock.findOne.mockReturnValue({ exec: jest.fn().mockResolvedValue(null) });
+    modelMock.create.mockResolvedValue({ _id: new Types.ObjectId() });
+    fetchSpy = jest.spyOn(global, 'fetch');
+    fetchSpy
+      .mockResolvedValueOnce(new Response(JSON.stringify(geocodeResponse(-46.7, -23.6)), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(directionsResponse(20000, 1800)), { status: 200 }));
+  };
+  const runCalculation = () =>
+    service.calculate(testUserId, { lat: -3.31673, lon: -40.092974 }, 'Destino', {
+      pricePerKm: 2,
+      minimumTravelFee: 20,
+      freeRadiusKm: 5,
+    });
+
+  it('calls the HeiGIT endpoints (api.openrouteservice.org was shut down)', async () => {
+    await buildModule('fake-key');
+    mockFullCalculation();
+
+    await runCalculation();
+
+    expect(String(fetchSpy.mock.calls[0][0])).toMatch(/^https:\/\/api\.heigit\.org\/pelias\/v1\/search\?/);
+    expect(String(fetchSpy.mock.calls[1][0])).toBe('https://api.heigit.org/openrouteservice/v2/directions/driving-car');
+    expect(fetchSpy.mock.calls[1][1].headers.Authorization).toBe('fake-key');
+  });
+
+  it('migrates an ORS_URL still pointing to the retired api.openrouteservice.org host', async () => {
+    await buildModule('fake-key', 'https://api.openrouteservice.org');
+    mockFullCalculation();
+
+    await runCalculation();
+
+    for (const [url] of fetchSpy.mock.calls) {
+      expect(String(url)).toContain('https://api.heigit.org/');
+      expect(String(url)).not.toContain('openrouteservice.org');
+    }
+  });
+
+  it('keeps a custom ORS_URL (ignoring a trailing slash)', async () => {
+    await buildModule('fake-key', 'https://ors.exemplo.com.br/');
+    mockFullCalculation();
+
+    await runCalculation();
+
+    expect(String(fetchSpy.mock.calls[1][0])).toBe(
+      'https://ors.exemplo.com.br/openrouteservice/v2/directions/driving-car',
+    );
+  });
+
+  it('never leaks a raw HTML error page to the user', async () => {
+    await buildModule('fake-key');
+    modelMock.findOne.mockReturnValue({ exec: jest.fn().mockResolvedValue(null) });
+    const html = '<!DOCTYPE html><html><body><p>The API has moved</p></body></html>';
+    fetchSpy = jest.spyOn(global, 'fetch').mockResolvedValueOnce(new Response(html, { status: 410 }));
+
+    const error = await runCalculation().catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(BadRequestException);
+    expect((error as BadRequestException).message).not.toContain('<');
+    expect((error as BadRequestException).message).toMatch(/serviço de rotas/);
   });
 
   it('throws NotFoundException when the address cannot be geocoded', async () => {
